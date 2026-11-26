@@ -28,6 +28,9 @@ class Settings:
     # How long startup waits for PostgreSQL (docker compose first boot).
     db_connect_timeout_seconds: float = float(os.getenv("DB_CONNECT_TIMEOUT", "60"))
     seed_deployments: bool = os.getenv("SEED_DEPLOYMENTS", "1") not in ("0", "false", "False")
+    # Bounded LRU of already-read pages (pages, not rows: memory stays flat
+    # no matter how large the paged result sets are).
+    page_cache_pages: int = _int("PAGE_CACHE_PAGES", 16)
 
 
 def get_settings() -> Settings:

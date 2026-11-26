@@ -43,6 +43,9 @@ class Binding:
     created_at: float
     updated_at: float
     rebind_count: int
+    # True when bound straight from a built-in template without a custom SQL
+    # override ("原样绑定"). Only such bindings are eligible for paged batches.
+    template_exact: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -137,6 +140,7 @@ class BindingStore:
                 created_at=old.created_at if old else now,
                 updated_at=now,
                 rebind_count=(old.rebind_count + 1) if old else 0,
+                template_exact=(tpl_id is not None) and not sql_explicit,
             )
             bucket[name] = binding
             return binding, old

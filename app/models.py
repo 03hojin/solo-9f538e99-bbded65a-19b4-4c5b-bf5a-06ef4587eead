@@ -6,6 +6,8 @@ from typing import Any
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from .pagination import MAX_PAGE_ROWS
+
 
 class QueryIn(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
@@ -91,7 +93,25 @@ class BatchIn(BaseModel):
                             },
                         ],
                     },
-                }
+                },
+                {
+                    "summary": "分页领取：回执只给行数，明细按页取",
+                    "value": {
+                        "max_prepares": 1,
+                        "paginate": True,
+                        "page_size": 200,
+                        "queries": [
+                            {
+                                "session": "alice",
+                                "name": "deploy_by_service",
+                                "params": {"service": "api-gateway"},
+                                "arrival_tick": 0,
+                                "duration_ticks": 2,
+                                "deadline_tick": 2,
+                            },
+                        ],
+                    },
+                },
             ]
         },
     )
@@ -120,6 +140,26 @@ class BatchIn(BaseModel):
         default=False,
         validation_alias=AliasChoices("dry_run", "plan_only", "preview"),
         description="只排程试算，不执行、不改动连接缓存。",
+    )
+    paginate: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "paginate", "paged", "pagination", "page_results", "paged_results",
+        ),
+        description=(
+            "开启分页领取：执行时把每个查询的结果在数据库内快照，回执只列各查询"
+            "行数（不随回执返回明细），再凭 批号/查询序号/页号 分页取明细。"
+            "仅适用于原样绑定的内置模板（PUT 绑定时不覆盖 sql）。"
+        ),
+    )
+    page_size: int = Field(
+        default=MAX_PAGE_ROWS,
+        ge=1,
+        le=MAX_PAGE_ROWS,
+        validation_alias=AliasChoices(
+            "page_size", "page_rows", "rows_per_page", "page_limit",
+        ),
+        description=f"每页明细行数（1..{MAX_PAGE_ROWS}，默认 {MAX_PAGE_ROWS}）。",
     )
 
 

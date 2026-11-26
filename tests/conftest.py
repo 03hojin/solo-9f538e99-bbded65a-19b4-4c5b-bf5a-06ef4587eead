@@ -40,6 +40,13 @@ def _clean_state(client):
     # Empty batch history.
     with state.runtime.store._lock:
         state.runtime.store._items.clear()
+    # Empty paged-result metadata/cache and drop leftover snapshot tables.
+    try:
+        state.runtime.pages.clear()
+        state.runtime.page_cache.clear()
+        state.runtime.drop_all_snapshot_tables()
+    except Exception:
+        pass
     # Empty both physical prepared-statement caches for cache-isolation tests.
     for slot in state.runtime.slots:
         with slot.lock:

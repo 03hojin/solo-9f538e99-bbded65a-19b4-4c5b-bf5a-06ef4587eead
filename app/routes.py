@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Path, Query
 from fastapi.responses import JSONResponse
 
 from . import state
 from .bindings import Binding, BindingNotFound, BindingValidationError
 from .models import BatchIn, BindingUpsert
-from .runtime import BatchBusy, BatchExecutionError, ResolvedQuery
+from .pagination import ConnectionsBusy, PageOutOfRange, PaginationNotAvailable
+from .runtime import BatchBusy, BatchExecutionError, PagingSpec, ResolvedQuery
 from .sqlnorm import map_params
 from .templates import TEMPLATES, list_templates
 
@@ -288,18 +289,67 @@ def resolve_queries(payload: BatchIn) -> list[ResolvedQuery]:
                 deadline_inclusive=inclusive,
             )
         )
+
+    if payload.paginate:
+        # Paged results are snapshotted DB-side and re-ordered by the
+        # template's own ORDER BY, so they are only offered for bindings that
+        # use a built-in template exactly as shipped (no custom SQL).
+        offenders = []
+        for i, rq in enumerate(resolved):
+            binding = bindings[i]
+            as_is = bool(
+                binding
+                and binding.template_exact
+                and binding.template in TEMPLATES
+                and TEMPLATES[binding.template].get("page_order_by")
+            )
+            if not as_is:
+                offenders.append(
+                    {
+                        "query_index": i,
+                        "session": rq.session,
+                        "query_name": rq.name,
+                        "template": rq.template,
+                    }
+                )
+        if offenders:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "pagination_not_supported",
+                    "message": (
+                        "分页领取仅适用于原样绑定的内置模板"
+                        "（PUT 绑定时只给 template、不覆盖 sql）；"
+                        "以下查询不满足条件，整批未受理。"
+                    ),
+                    "queries": offenders,
+                },
+            )
     return resolved
 
 
 def _run_batch(payload: BatchIn) -> dict[str, Any]:
     resolved = resolve_queries(payload)
+    paging = None
+    if payload.paginate:
+        paging = PagingSpec(
+            page_size=payload.page_size,
+            order_by={
+                rq.index: TEMPLATES[rq.template]["page_order_by"] for rq in resolved
+            },
+        )
     try:
         return state.runtime.submit_batch(
             resolved=resolved,
             max_prepares=payload.max_prepares,
             inclusive_deadline=payload.inclusive_deadline,
             dry_run=payload.dry_run,
-            request_echo={"query_count": len(payload.queries)},
+            paging=paging,
+            request_echo={
+                "query_count": len(payload.queries),
+                "paginate": payload.paginate,
+                "page_size": payload.page_size if payload.paginate else None,
+            },
         )
     except BatchBusy as exc:
         raise HTTPException(
@@ -323,7 +373,10 @@ def plan_batch_only(payload: BatchIn) -> dict[str, Any]:
     return record
 
 
-@router.post("/batches", summary="提交一批（至多 8 个查询）：排程并在 PostgreSQL 实际取数")
+@router.post(
+    "/batches",
+    summary="提交一批（至多 8 个查询）：排程并在 PostgreSQL 实际取数；paginate=true 时结果库内快照、分页领取",
+)
 def submit_batch(payload: BatchIn):
     record = _run_batch(payload)
     if record.get("status") == "rejected":
@@ -366,3 +419,48 @@ def get_batch(batch_id: str) -> dict[str, Any]:
             status_code=404, detail={"code": "batch_not_found", "batch_id": batch_id}
         )
     return record
+
+
+@router.get(
+    "/batches/{batch_id}/queries/{query_index}/pages/{page}",
+    summary="分页领取某查询的明细（凭 批号/查询序号/页号，每页最多 200 行）",
+)
+def get_result_page(
+    batch_id: str,
+    query_index: int = Path(ge=0, description="查询在批次中的序号（从 0 开始）"),
+    page: int = Path(ge=1, description="页号，从 1 开始"),
+) -> dict[str, Any]:
+    try:
+        return state.runtime.read_page(batch_id, query_index, page)
+    except PaginationNotAvailable as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": getattr(exc, "code", "pagination_not_available"),
+                "message": str(exc),
+                "batch_id": batch_id,
+                "query_index": query_index,
+            },
+        ) from exc
+    except PageOutOfRange as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "page_out_of_range",
+                "message": str(exc),
+                "batch_id": batch_id,
+                "query_index": query_index,
+                "page": page,
+            },
+        ) from exc
+    except ConnectionsBusy as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "connections_busy",
+                "message": str(exc),
+                "batch_id": batch_id,
+                "query_index": query_index,
+                "page": page,
+            },
+        ) from exc

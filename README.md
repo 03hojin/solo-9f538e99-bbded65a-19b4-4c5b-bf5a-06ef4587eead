@@ -6,6 +6,11 @@
 限额/时限判定 → 真实 PostgreSQL 取数 → 出错核对缓存」完整跑通，并提供
 `docker compose` 一键启动与 Swagger `/docs`。
 
+一批查出 10 万行也不用把整份明细留在应用内存：批次入口加 `paginate=true`
+（限原样绑定的内置模板），执行时在取数连接上把结果 **库内快照**
+（`CREATE TABLE ... AS EXECUTE`），回执只列各查询行数；发布端再凭
+**批号 / 查询序号 / 页号** 分页领取明细，每页最多 **200 行**。
+
 ---
 
 ## 1. 快速开始
@@ -39,6 +44,9 @@ python scripts/serve_local.py
 
 # 另开一个终端，跑「同名改绑 + 限额批次」全流程实测脚本（33 项断言）
 python scripts/demo_http.py
+
+# 以及「分页领取」实测脚本（24 项断言）
+python scripts/demo_pagination.py
 ```
 
 也可以对任意已运行的实例（包括 compose 起的实例）运行：
@@ -52,7 +60,7 @@ BASE_URL=http://localhost:8000 python scripts/demo_http.py
 ```bash
 pip install -r requirements-dev.txt
 pytest -q
-# 29 passed
+# 43 passed
 ```
 
 测试默认通过 `pgserver` 自动启动一个真实 PostgreSQL 16；若设置了
@@ -116,6 +124,8 @@ curl -X PUT http://localhost:8000/api/sessions/bob/bindings/rpt \
 | `duration_ticks` / `duration` / `occupy_ticks` … | 独占连接的占用拍数 |
 | `deadline_tick` / `deadline` / `latest_finish_tick` … | 最迟完成拍 |
 | 顶层 `max_prepares` / `prepare_limit` / `prepare_budget` … | **全批 PREPARE 次数上限** |
+| 顶层 `paginate` / `paged` / `pagination` … | **分页领取**：结果库内快照，回执只列行数（见 §3.1） |
+| 顶层 `page_size` / `rows_per_page` … | 每页明细行数，1–200，默认 200 |
 
 拍的口径（响应里也会写明）：查询从 `start = max(arrival, 连接空闲拍)` 开始，
 `end = start + duration`，标准口径要求 **`end <= deadline`**；此时
@@ -161,6 +171,57 @@ curl -X POST http://localhost:8000/api/batches \
 - `POST /api/batches/submit`：信封风格，**始终 HTTP 200**，用 `ok/status` 判断。
 - 另有根路径别名 `/batches`、`/sessions`、`/cache` 等（不出现在 `/docs` 中，
   保持 Swagger 整洁）。
+
+---
+
+## 3.1 分页领取：一批 10 万行也不占应用内存
+
+在 `POST /api/batches`（`/docs` 原批次入口）上加 `paginate=true` 即可开启，
+**仅适用于原样绑定的内置模板**（PUT 绑定时只给 `template`、不覆盖 `sql`；
+绑定响应里的 `template_exact=true` 即表示原样绑定）。排程、执行顺序、实际
+PREPARE 限额与非分页批次完全一致。
+
+```bash
+curl -X POST http://localhost:8000/api/batches \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "max_prepares": 1, "paginate": true, "page_size": 200,
+    "queries": [
+      {"session":"alice","name":"rpt","params":{"service":"api-gateway"},
+       "arrival_tick":0,"duration_ticks":2,"deadline_tick":2}
+    ]
+  }'
+```
+
+行为约定：
+
+- **回执只列行数**：执行时在计划连接上 `CREATE TABLE rps_<批号>_<序号> AS
+  EXECUTE <预备语句>`，把整份结果快照在 **数据库内**；生成回执全程数据库
+  连接向应用传的明细 **累计 0 行**（上限 200 行），打包返回的明细也是 0 行
+  （`pagination.detail_rows_in_response=0`）。成功响应与历史详情保留原元数据
+  （连接/PID/起止拍/缓存命中/PREPARE 数/语句名/列名），`queries[i]` 只多
+  `row_count` 与分页链接，不再有 `rows`/`records`。
+- **凭 批号/查询序号/页号 取明细**：
+
+  ```
+  GET /api/batches/{batch_id}/queries/{query_index}/pages/{page}
+  ```
+
+  页号从 1 开始，按快照时模板的 `ORDER BY deployed_at DESC, id DESC`（`id`
+  唯一，全序确定）还原 **原顺序**；每页最多 **200 行**。应用只缓冲当前页与
+  一个有界 LRU 已读页缓存（默认 16 页，`PAGE_CACHE_PAGES` 可调），**不随
+  结果总行数增长**。
+- **源记录更新后，未读页仍给原值**：明细来自受理时的库内快照副本，之后对
+  `deployments` 的 UPDATE/DELETE 不影响任何一页。
+- **连接占用**：任一连接空闲即可读未读页（自动选空闲的那条）；两条都忙时，
+  已读页仍可从页缓存重取（HTTP 200、`served_from=page_cache`），未读页返回
+  **409 `connections_busy`**。
+- **失败不开放分页**：取数或快照存储任一步失败 → 整批按原有出错语义 500，
+  `pagination.enabled=false`，已产生的快照表立即清理。
+- **随回执淘汰清理**：批次历史有界（200 条），回执被淘汰时其快照表、分页
+  元数据、已读页缓存一并删除；应用重启时也会清扫遗留的 `rps_*` 快照表。
+- 不满足条件的绑定（自定义 SQL、模板+覆盖 SQL）配 `paginate=true` →
+  **422 `pagination_not_supported`**，整批不受理、不执行。
 
 ---
 
@@ -230,7 +291,25 @@ $$\sum_{k=0}^{n}\binom{n}{k}k!(n-k)!=(n+1)n!\le 9\cdot 40320=362\,880$$
 每天 4 个服务，含版本、环境、状态、部署时间、发布人），保证按服务/版本/日期
 筛选都有非空且可断言的结果（例如 `2026-11-10` 恰好 4 条）。
 
-### 4.5 HTTP 面（`app/main.py`、`app/routes.py`、`app/models.py`）
+### 4.5 分页快照（`app/pagination.py`、`app/runtime.py`）
+
+- **库内快照**：分页批次的每个查询在计划连接上执行
+  `CREATE TABLE rps_<批号>_<序号> AS EXECUTE rq_<hash>(...)`——明细全程不进
+  应用内存；行数取自命令标签（`SELECT n`），列名用 `SELECT * ... LIMIT 0`
+  探测（0 行明细传输）。快照是普通表，两条连接都能读。
+- **应用侧只有两类小状态**：`PaginationRegistry`（每查询一条元数据：表名、
+  行数、页数、列名、ORDER BY，绝无行内容）和 `PageCache`（已读页 LRU，
+  容量固定 16 页）。缓冲正文为 O(页容量 × 每页行数)，与结果总行数无关。
+- **原顺序还原**：六个内置模板都以 `ORDER BY deployed_at DESC, id DESC`
+  结尾且 `id` 唯一，分页读取时重放同一全序即得原顺序；模板的
+  `page_order_by` 在受理时冻结进元数据。
+- **页读取连接选择**：依次非阻塞尝试两条连接（`lock.acquire(blocking=False)`），
+  第一条空闲的承担读取；都忙则查页缓存，未命中返回 409。
+- **清理**：`BatchStore` 增加 `on_evict` 回调——回执被淘汰时弹出注册表项、
+  清空该批页缓存、best-effort `DROP TABLE`；启动时再按 `rps_%` 前缀清扫
+  一遍遗留快照表（历史在内存，重启即孤儿）。
+
+### 4.6 HTTP 面（`app/main.py`、`app/routes.py`、`app/models.py`）
 
 - 规范入口前缀 `/api`，全部进入 `/docs`；同一路由器再无根前缀挂载一份作为别名，
   但用 `include_in_schema=False` 隐藏，避免 Swagger 重复。
@@ -245,6 +324,7 @@ GET      /api/bindings , POST/PUT /api/bindings
 GET      /api/templates
 POST     /api/batches , /api/batches/plan , /api/batches/submit
 GET      /api/batches , /api/batches/{id}
+GET      /api/batches/{id}/queries/{qi}/pages/{page}   # 分页领取明细
 GET      /api/cache , POST /api/cache/reconcile
 GET      /api/connections
 GET      /api/deployments?service=&version=&date=
@@ -263,7 +343,7 @@ Pydantic 2.14.4 / uvicorn 0.54.0；测试与本地演练通过 `pgserver 0.1.4`
 
 ```text
 $ pytest -q
-29 passed, 2 warnings in 1.90s
+43 passed, 2 warnings in 3.10s
 ```
 
 - `tests/test_planner.py`（10）：冷缓存 0 限额、最小 PREPARE 数、热缓存 0 限额、
@@ -275,6 +355,13 @@ $ pytest -q
   **限额拒绝且缓存逐字不变**、限额受理后 0 限额全命中、
   **每连接容量 2 的跨批 LRU 淘汰**、**执行出错停止 + sqlstate + 核对恢复**、
   超 8 条 422、**持锁时 409**、试算不动缓存、信封与根别名。
+- `tests/test_pagination.py`（14）：分页回执只列行数且原元数据保留、
+  排程/PREPARE 限额不变、按原顺序取满 7 页、默认页大小 200 与上限校验、
+  页号/批号/序号错误、**源记录更新后未读页仍给原值**、**任一空闲连接可读
+  未读页**、**两连接占满时已读页可重取/未读页 409**、**回执淘汰清理快照表
+  与页缓存**、非原样绑定 422、**执行失败整批不开放分页且清理快照**、
+  试算/信封入口、1000 行与 **100 000 行**结果集下应用缓冲不随总行数增长
+  （回执无明细、页缓存以页计）。
 
 ### 5.2 同名改绑 + 限额批次真机演练
 
@@ -320,6 +407,35 @@ DEMO EXIT=0，33 项 [PASS]，0 失败
 另外验证了镜像启动命令本身：带 `DATABASE_URL` 直接执行 Dockerfile 的 CMD
 `uvicorn app.main:app --host 0.0.0.0 --port 8000` 可正常启动、`/health=ok`。
 
+### 5.3 分页领取真机演练
+
+```text
+$ python scripts/serve_local.py        # 内嵌 PG + uvicorn
+$ python scripts/demo_pagination.py
+...
+=== P1. paged batch receipt: counts only, metadata kept ===
+  [PASS] paged batch accepted & completed
+  [PASS] pagination enabled, page_size=3, cap 200
+  [PASS] receipt carries 0 detail rows
+  [PASS] query result lists row_count only (no rows/records)
+  [PASS] original metadata kept (pid/ticks/prepare/statement/columns)
+  [PASS] page_count = ceil(21/3) = 7
+    batch=d135347cd53c rows=21 pages=7 first_page=/api/batches/d135347cd53c/queries/0/pages/1
+  [PASS] history detail keeps metadata + counts, no detail rows
+
+=== P2. fetch every page in the original order ===
+  [PASS] page 1 -> 200 ... page 7 -> 200
+  [PASS] page sizes are 3,3,3,3,3,3,3
+  [PASS] concatenated pages == original order
+  [PASS] re-read of a read page hits the bounded page cache
+...
+ALL PAGINATION DEMO CHECKS PASSED（24 项 [PASS]，0 失败）
+```
+
+源记录更新与连接占满两个场景需要进程内控制（直接改库、持有连接锁），由
+`tests/test_pagination.py` 覆盖（见 §5.1）；100 000 行场景也在 pytest 中
+实测：回执体 < 20 KB、页缓存只持有已读页。
+
 ---
 
 ## 6. 目录结构
@@ -327,20 +443,22 @@ DEMO EXIT=0，33 项 [PASS]，0 失败
 ```text
 app/
   main.py        # FastAPI、lifespan、/ 与 /health、双前缀挂载
-  routes.py      # 全部 HTTP 端点与批次编排
-  models.py      # Pydantic 输入模型（多别名兼容）
-  bindings.py    # 线程安全的 (session,name) 绑定存储与快照
-  templates.py   # 6 个按服务/版本/日期筛选的内置参数化 SQL
+  routes.py      # 全部 HTTP 端点与批次编排（含分页领取端点）
+  models.py      # Pydantic 输入模型（多别名兼容，含 paginate/page_size）
+  bindings.py    # 线程安全的 (session,name) 绑定存储与快照（template_exact 标记）
+  templates.py   # 6 个按服务/版本/日期筛选的内置参数化 SQL（含 page_order_by）
   sqlnorm.py     # $1 / :name / %(name)s -> 规范 $n，hash 与单语句校验
   planner.py     # 双连接 + LRU(2) 的精确枚举排程器（纯函数）
-  runtime.py     # 2 条 psycopg 连接、真实 PREPARE/EXECUTE、出错核对
+  runtime.py     # 2 条 psycopg 连接、真实 PREPARE/EXECUTE、库内快照、出错核对
+  pagination.py  # 分页元数据注册表 + 有界已读页 LRU 缓存
   seed.py        # deployments 建表 + 84 条内置部署记录
-  store.py       # 内存批次记录
+  store.py       # 内存批次记录（带回执淘汰回调）
   config.py      # 环境变量配置
-tests/           # 29 个 pytest（planner 单测 + 真实 PG 的 HTTP E2E）
+tests/           # 43 个 pytest（planner 单测 + 真实 PG 的 HTTP E2E + 分页 E2E）
 scripts/
   serve_local.py # pgserver + uvicorn 本地一键
   demo_http.py   # 同名改绑 / 限额 / 权衡 / 出错恢复 实测脚本（仅标准库）
+  demo_pagination.py # 分页领取实测脚本（仅标准库）
 Dockerfile
 docker-compose.yml
 requirements.txt / requirements-dev.txt
@@ -363,7 +481,8 @@ requirements.txt / requirements-dev.txt
    （演练数据量很小，结果等价；若要更逼真可改成每连接一个 worker 并发执行）。
 4. **绑定与批次记录仅存内存**：应用/容器重启后需要重新 PUT 绑定、批次历史清空；
    `deployments` 数据在 compose 的 `pgdata` 卷中持久化；预备语句依附于两条长连接，
-   应用重启后自然为空并会按需重新 PREPARE。
+   应用重启后自然为空并会按需重新 PREPARE。分页快照表（`rps_*`）留在库中但
+   已失去对应回执，启动时按前缀统一清扫。
 5. **SQL 面向可信内网演练**：只做了「单条语句」校验，没有强制只读角色/白名单/
    鉴权。生产化建议使用只读 DB 角色，并以 `EXPLAIN`/解析器禁止
    INSERT/UPDATE/DELETE/DDL 与数据修改型 CTE。
@@ -371,3 +490,15 @@ requirements.txt / requirements-dev.txt
    `max_length=8`。
 7. 没有配 CI workflow，也没有用真实浏览器点 Swagger UI（仅验证 `/docs` 200 与
    OpenAPI 内容）。
+8. **分页的边界**：
+   - 已读页重取（两连接都忙时）以页缓存容量为限（默认 16 页 LRU）；更早读过的
+     页被挤出后，两连接都忙时同样返回 409，等任一连接空闲即可再读。这是
+     「缓冲不随总行数增长」的必然取舍。
+   - 快照是普通表，回执淘汰才删除；若淘汰时的 DROP 失败（如连接恰好不可用），
+     依赖启动清扫兜底，极端情况下快照会比回执多活一段时间。
+   - 原顺序依赖内置模板的全序 `ORDER BY`（`id` 唯一）；这也是分页仅开放给
+     原样绑定内置模板的原因——自定义 SQL 无法保证可重放的全序。
+   - 快照创建与回执写库不是同一事务：执行中途失败会清理本批已建快照；
+     清理本身失败时才可能留孤儿表（启动清扫兜底）。
+   - 10 万行场景在 pytest 实测通过，但演练库未灌 10 万行种子数据；
+     大数据量验证由测试现场插入（`generate_series`）完成。
